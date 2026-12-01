@@ -29,10 +29,17 @@ export function myBridge() {
 // Troca o IP público da minha ponte pelo IP da rede de casa nos candidatos
 // "relay" que chegam dos outros. Assim o meu PC fala com a ponte por dentro de
 // casa, sem depender do roteador aceitar "dar a volta" (hairpin).
+// Só troca as portas que são da MINHA ponte: quem mora na mesma casa tem o mesmo
+// IP público, e a ponte dessa pessoa precisa continuar indo para o PC dela.
 export function fixRemoteSdp(sdp) {
   if (!mine || !sdp) return sdp
   const ip = mine.publicIp.replace(/\./g, '\\.')
-  return sdp.replace(new RegExp(` ${ip} (\\d+) typ relay`, 'g'), ` ${mine.lanIp} $1 typ relay`)
+  const min = Number(mine.relayMin) || 0
+  const max = Number(mine.relayMax) || 0
+  return sdp.replace(new RegExp(` ${ip} (\\d+) typ relay`, 'g'), (whole, port) => {
+    const p = Number(port)
+    return p >= min && p <= max ? ` ${mine.lanIp} ${port} typ relay` : whole
+  })
 }
 
 // Testa se uma ponte responde de verdade (pede um endereço a ela) antes de usar.

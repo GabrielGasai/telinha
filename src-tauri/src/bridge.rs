@@ -24,10 +24,12 @@ use webrtc_util::vnet::net::Net;
 
 const REALM: &str = "telinha";
 const USER: &str = "telinha";
-// Porta principal da ponte e faixa usada para repassar o vídeo/áudio.
-const MAIN_PORTS: [u16; 3] = [3478, 3479, 3480];
-const RELAY_MIN: u16 = 49_400;
-const RELAY_MAX: u16 = 49_415;
+// Porta principal da ponte e faixas usadas para repassar o vídeo/áudio.
+// Duas pessoas na mesma casa dividem o mesmo roteador: quem abriu o Telinha
+// primeiro fica com uma faixa, e o outro PC usa a próxima livre.
+const MAIN_PORTS: [u16; 5] = [3478, 3479, 3480, 3481, 3482];
+const RELAY_BASES: [u16; 6] = [49_400, 49_420, 49_440, 49_460, 49_480, 49_500];
+const RELAY_COUNT: u16 = 16;
 // O roteador mantém as portas abertas por 2 horas (renovado ao entrar de novo).
 const LEASE_SECS: u32 = 7200;
 
@@ -40,6 +42,9 @@ pub struct BridgeInfo {
     pub public_ip: String,
     pub lan_ip: String,
     pub port: u16,
+    /// Faixa de portas que o roteador abriu para ESTE PC repassar vídeo/áudio.
+    pub relay_min: u16,
+    pub relay_max: u16,
     pub user: String,
     pub pass: String,
 }
@@ -122,41 +127,40 @@ fn random_pass() -> String {
     out
 }
 
-fn open_ports(gw: &Gateway, lan: Ipv4Addr) -> Result<(u16, Vec<u16>), String> {
-    let mut mapped = Vec::new();
-    let mut main = None;
-    for p in MAIN_PORTS {
-        if gw
-            .add_port(
-                PortMappingProtocol::UDP,
-                p,
-                SocketAddr::V4(SocketAddrV4::new(lan, p)),
-                LEASE_SECS,
-                "Telinha",
-            )
-            .is_ok()
-        {
-            mapped.push(p);
-            main = Some(p);
-            break;
+// Abre a porta principal e uma faixa INTEIRA de portas para repassar o vídeo.
+// Se o roteador recusar alguma porta da faixa (normalmente porque outro PC da
+// mesma casa já está com ela), devolve essa faixa e tenta a próxima. Antes, a
+// ponte dizia "ligada" mesmo sem as portas, e o vídeo ia parar no PC errado.
+// Devolve (porta principal, início da faixa, todas as portas abertas).
+fn open_ports(gw: &Gateway, lan: Ipv4Addr) -> Result<(u16, u16, Vec<u16>), String> {
+    let map = |p: u16| {
+        gw.add_port(
+            PortMappingProtocol::UDP,
+            p,
+            SocketAddr::V4(SocketAddrV4::new(lan, p)),
+            LEASE_SECS,
+            "Telinha",
+        )
+        .is_ok()
+    };
+    let main = MAIN_PORTS.iter().copied().find(|&p| map(p)).ok_or("porta")?;
+    for base in RELAY_BASES {
+        let mut got: Vec<u16> = Vec::new();
+        for p in base..base + RELAY_COUNT {
+            if !map(p) {
+                break;
+            }
+            got.push(p);
         }
-    }
-    let main = main.ok_or("porta")?;
-    for p in RELAY_MIN..=RELAY_MAX {
-        if gw
-            .add_port(
-                PortMappingProtocol::UDP,
-                p,
-                SocketAddr::V4(SocketAddrV4::new(lan, p)),
-                LEASE_SECS,
-                "Telinha",
-            )
-            .is_ok()
-        {
-            mapped.push(p);
+        if got.len() == RELAY_COUNT as usize {
+            let mut mapped = vec![main];
+            mapped.extend(got);
+            return Ok((main, base, mapped));
         }
+        close_ports(gw, &got);
     }
-    Ok((main, mapped))
+    close_ports(gw, &[main]);
+    Err("porta".into())
 }
 
 fn close_ports(gw: &Gateway, ports: &[u16]) {
@@ -180,7 +184,7 @@ pub async fn start_bridge(state: tauri::State<'_, BridgeState>) -> Result<Bridge
 
     // Procurar o roteador e abrir as portas (operações que travam: fora da thread principal).
     let found = tokio::task::spawn_blocking(
-        move || -> Result<(Gateway, IpAddr, u16, Vec<u16>), String> {
+        move || -> Result<(Gateway, IpAddr, u16, u16, Vec<u16>), String> {
             let mut opts = SearchOptions::default();
             opts.timeout = Some(Duration::from_secs(4));
             let gw = igd_next::search_gateway(opts).map_err(|_| "sem-roteador".to_string())?;
@@ -190,14 +194,14 @@ pub async fn start_bridge(state: tauri::State<'_, BridgeState>) -> Result<Bridge
             if !is_public(&ext) {
                 return Err("cgnat".into());
             }
-            let (main, mapped) = open_ports(&gw, lan)?;
-            Ok((gw, ext, main, mapped))
+            let (main, relay_min, mapped) = open_ports(&gw, lan)?;
+            Ok((gw, ext, main, relay_min, mapped))
         },
     )
     .await
     .map_err(|e| e.to_string())?;
 
-    let (gateway, ext, port, mapped) = match found {
+    let (gateway, ext, port, relay_min, mapped) = match found {
         Ok(v) => v,
         Err(reason) => return Ok(fail(&reason)),
     };
@@ -219,8 +223,8 @@ pub async fn start_bridge(state: tauri::State<'_, BridgeState>) -> Result<Bridge
             conn,
             relay_addr_generator: Box::new(RelayAddressGeneratorRanges {
                 relay_address: ext,
-                min_port: RELAY_MIN,
-                max_port: RELAY_MAX,
+                min_port: relay_min,
+                max_port: relay_min + RELAY_COUNT - 1,
                 max_retries: 30,
                 address: "0.0.0.0".to_owned(),
                 net: Arc::new(Net::new(None)),
@@ -247,6 +251,8 @@ pub async fn start_bridge(state: tauri::State<'_, BridgeState>) -> Result<Bridge
         public_ip: ext.to_string(),
         lan_ip: lan.to_string(),
         port,
+        relay_min,
+        relay_max: relay_min + RELAY_COUNT - 1,
         user: USER.into(),
         pass,
     };
